@@ -387,6 +387,191 @@ if (requireNamespace("lfe", quietly = TRUE)) {
   })
 }
 
+# support for fixest ----
+if (requireNamespace("fixest", quietly = TRUE)) {
+  test_that("sdc_model() works for simple and clustered feols", {
+    data("sdc_model_DT")
+    options(sdc.id_var = "id")
+
+    feols_1 <- fixest::feols(y ~ x_1 + x_2, data = sdc_model_DT)
+    expect_equal(
+      sdc_model(sdc_model_DT, feols_1),
+      ref_1,
+      ignore_attr = TRUE
+    )
+
+    feols_2 <- fixest::feols(
+      y ~ x_1 + x_2 | id,
+      data = sdc_model_DT,
+      cluster = ~id
+    )
+    expect_equal(
+      sdc_model(sdc_model_DT, feols_2, "id"),
+      ref_1,
+      ignore_attr = TRUE
+    )
+  })
+
+  test_that("sdc_model() handles feols fixed effects and singletons (#109)", {
+    set.seed(1)
+    n <- 200
+    dt <- data.table(
+      id = rep(1:20, each = 10),
+      group1 = sample(letters[1:5], n, replace = TRUE),
+      group2 = sample(1:10, n, replace = TRUE),
+      time = rep(1:10, times = 20),
+      x = rnorm(n)
+    )
+    dt[, y := x + rnorm(n)]
+
+    model <- suppressMessages(
+      fixest::feols(
+        y ~ x | group1^group2 + group1^time,
+        data = dt,
+        cluster = ~id
+      )
+    )
+    expect_lt(model$nobs, nrow(dt))
+    expect_true(length(model$obs_selection$obsRemoved) > 0L)
+
+    res <- sdc_model(data = dt, model = model, id_var = "id")
+    expect_s3_class(res, "sdc_model")
+    expect_identical(res$distinct_ids$distinct_ids, 20L)
+    expect_named(res$terms, "x")
+    expect_identical(res$terms$x$distinct_ids, 20L)
+
+    # Verify dropped singletons are excluded from distinct_ids
+    dt_small <- data.table(
+      id = c(1:5, 1:5, 6L),
+      g1 = c(rep("a", 10), "b"),
+      g2 = c(rep(c("u", "v"), each = 5), "w"),
+      x = seq_len(11)
+    )
+    dt_small[, y := x + c(0, 1, -1, 0.5, -0.5, 0.2, -0.2, 0.3, -0.3, 0.1, 0)]
+    model_small <- suppressMessages(
+      fixest::feols(y ~ x | g1 + g2, data = dt_small)
+    )
+    expect_lt(model_small$nobs, nrow(dt_small))
+    res_small <- sdc_model(data = dt_small, model = model_small, id_var = "id")
+    expect_identical(res_small$distinct_ids$distinct_ids, 5L)
+
+    # Verify disclosure warning when NAs in x_3 leave fewer than 5 distinct IDs
+    data("sdc_model_DT")
+    model_na <- suppressMessages(
+      fixest::feols(y ~ x_1 + x_2 + x_3 | dummy_1, data = sdc_model_DT)
+    )
+    expect_lt(model_na$nobs, nrow(sdc_model_DT))
+    expect_warning(
+      res_na <- sdc_model(data = sdc_model_DT, model = model_na, id_var = "id"),
+      paste(
+        cli::style_bold("DISCLOSURE PROBLEM:"),
+        "Not enough distinct entities."
+      ),
+      fixed = TRUE
+    )
+    expect_identical(res_na$distinct_ids$distinct_ids, 4L)
+
+    # Verify disclosure warning for sparse dummy levels (plain and fixest::i())
+    model_sparse <- fixest::feols(
+      y ~ x_1 + x_2 + dummy_3,
+      data = sdc_model_DT
+    )
+    expect_warning(
+      res_sparse <- sdc_model(
+        data = sdc_model_DT,
+        model = model_sparse,
+        id_var = "id"
+      ),
+      paste(
+        cli::style_bold("DISCLOSURE PROBLEM:"),
+        "Not enough distinct entities."
+      ),
+      fixed = TRUE
+    )
+    expect_true("dummy_3" %in% names(res_sparse$terms))
+    expect_identical(
+      res_sparse$terms$dummy_3[dummy_3 == "FR", distinct_ids],
+      4L
+    )
+
+    model_i <- fixest::feols(
+      y ~ x_1 + x_2 + i(dummy_3),
+      data = sdc_model_DT
+    )
+    expect_warning(
+      res_i <- sdc_model(
+        data = sdc_model_DT,
+        model = model_i,
+        id_var = "id"
+      ),
+      paste(
+        cli::style_bold("DISCLOSURE PROBLEM:"),
+        "Not enough distinct entities."
+      ),
+      fixed = TRUE
+    )
+    expect_true("dummy_3" %in% names(res_i$terms))
+    expect_identical(
+      res_i$terms$dummy_3[dummy_3 == "FR", distinct_ids],
+      4L
+    )
+
+    # Verify intercept-and-FE-only models do not crash on empty tidy()
+    model_fe_only <- fixest::feols(y ~ 1 | dummy_1, data = sdc_model_DT)
+    res_fe_only <- sdc_model(
+      data = sdc_model_DT,
+      model = model_fe_only,
+      id_var = "id"
+    )
+    expect_identical(res_fe_only$distinct_ids$distinct_ids, 10L)
+    expect_length(res_fe_only$terms, 0L)
+
+    # Verify unsupported fixest constructs fail closed instead of failing open
+    model_factor <- fixest::feols(
+      y ~ x_1 + x_2 + factor(dummy_3),
+      data = sdc_model_DT
+    )
+    expect_error(
+      sdc_model(data = sdc_model_DT, model = model_factor, id_var = "id"),
+      "Unsupported term syntax"
+    )
+
+    model_iv <- fixest::feols(
+      y ~ x_1 | dummy_1 | x_2 ~ x_4,
+      data = sdc_model_DT
+    )
+    expect_error(
+      sdc_model(data = sdc_model_DT, model = model_iv, id_var = "id"),
+      "Instrumental variable 'fixest' models are not supported"
+    )
+
+    model_multi <- fixest::feols(
+      y ~ x_1 | sw(dummy_1, dummy_2),
+      data = sdc_model_DT
+    )
+    expect_error(
+      sdc_model(data = sdc_model_DT, model = model_multi, id_var = "id"),
+      "fixest_multi"
+    )
+
+    # Verify mismatched data raises an error
+    expect_error(
+      sdc_model(data = dt[1:10], model = model, id_var = "id"),
+      "'data' is not the data.frame which was used in 'model'.",
+      fixed = TRUE
+    )
+    expect_error(
+      sdc_model(
+        data = dt[, !("x"), with = FALSE],
+        model = model,
+        id_var = "id"
+      ),
+      "'data' is not the data.frame which was used in 'model'.",
+      fixed = TRUE
+    )
+  })
+}
+
 test_that("Bug from #79 is solved", {
   # x_id identifies an id
   data("sdc_model_DT")

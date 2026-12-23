@@ -29,6 +29,7 @@ Imports:
     utils
 Suggests: 
     cffr,
+    fixest,
     knitr,
     lfe,
     rmarkdown,

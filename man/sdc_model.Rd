@@ -42,6 +42,18 @@ Checks if your model complies to RDC rules. Checks for overall
 number of entities and number of entities for each level of dummy
 variables.
 }
+\details{
+For \code{fixest} models (such as \code{fixest::feols()}), \code{sdc_model()}
+derives the estimation sample from \code{obs_selection} and checks
+\code{data} dimensions and formula variable names instead of extracting
+\code{model.frame()}, which returns an empty list for \code{fixest} objects.
+Absorbed fixed effects are accounted for in the estimation sample and
+overall \code{distinct_ids} count, while only non-absorbed regression terms
+are checked individually. \code{fixest::i()} terms are supported for
+unbinned categorical variables. \code{fixest_multi} objects, instrumental
+variable \code{fixest} models, and wrapped or transformed terms such as
+\code{factor()}, \code{log()}, or lags are not supported.
+}
 \examples{
 # Check simple models
 model_1 <- lm(y ~ x_1 + x_2, data = sdc_model_DT)

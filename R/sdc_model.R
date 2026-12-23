@@ -28,6 +28,17 @@
 #' model_3 <- lm(y ~ x_1 + x_2 + dummy_3, data = sdc_model_DT)
 #' sdc_model(data = sdc_model_DT, model = model_3, id_var = "id")
 #'
+#' @details For `fixest` models (such as `fixest::feols()`), `sdc_model()`
+#'   derives the estimation sample from `obs_selection` and checks
+#'   `data` dimensions and formula variable names instead of extracting
+#'   `model.frame()`, which returns an empty list for `fixest` objects.
+#'   Absorbed fixed effects are accounted for in the estimation sample and
+#'   overall `distinct_ids` count, while only non-absorbed regression terms
+#'   are checked individually. `fixest::i()` terms are supported for
+#'   unbinned categorical variables. `fixest_multi` objects, instrumental
+#'   variable `fixest` models, and wrapped or transformed terms such as
+#'   `factor()`, `log()`, or lags are not supported.
+#'
 #' @export
 #'
 sdc_model <- function(data, model, id_var = getOption("sdc.id_var"), fill_id_var = FALSE) {
@@ -45,40 +56,77 @@ sdc_model <- function(data, model, id_var = getOption("sdc.id_var"), fill_id_var
 
   checkmate::assert_true(exists("model"))
 
-  # Extract model_frame (if possible) to check if 'data' is the same data which
-  # was used in 'model'. This check is only meaningful if the model_frame can
-  # actually be extracted using model.frame().
-  model_frame <- tryCatch(
-    data.table::as.data.table(model.frame(model)),
-    error = function(error) data
-  )
-  if (!data.table::fsetequal(
-    stats::na.omit(model_frame),
-    stats::na.omit(data[, names(model_frame), with = FALSE])
-  )) {
-    stop("'data' is not the data.frame which was used in 'model'.")
+  if (inherits(model, "fixest_multi")) {
+    stop(
+      "Models of class 'fixest_multi' are not supported. ",
+      "Check individual submodels instead."
+    )
   }
 
-
-  # check if model is supported by broom::augment() ... ----
-  data_model <- tryCatch(
-    broom::augment(model, data = model_frame),
-    error = function(error) {
-      paste("Models of class'", class(model), "'are not (yet) supported.")
+  obs_idx <- NULL
+  if (inherits(model, "fixest")) {
+    if (!is.null(model$fml_all$iv)) {
+      stop(
+        "Instrumental variable 'fixest' models are not supported ",
+        "by sdc_model()."
+      )
     }
-  )
-
-  # ... and extract the model_frame / model_dt
-  model_vars <- setdiff(
-    names(data_model),
-    c(
-      ".fitted", ".se.fit", ".resid", ".hat", ".sigma", ".cooksd", ".std.resid",
-      ".rownames", ".cluster",
-      id_var
-      # exclude id_var because it will will be added below anyway. It might be
-      # listed here, if it's used for clustering in felm() for example.
+    fml_list <- if (!is.null(model$fml_all)) model$fml_all else list(model$fml)
+    fml_vars <- unique(
+      unlist(lapply(fml_list, all.vars), use.names = FALSE)
     )
-  )
+    if (
+      (!is.null(model$nobs_origin) && nrow(data) != model$nobs_origin) ||
+        !all(fml_vars %in% names(data))
+    ) {
+      stop("'data' is not the data.frame which was used in 'model'.")
+    }
+    obs_idx <- seq_len(nrow(data))
+    for (sel in model$obs_selection) {
+      obs_idx <- obs_idx[sel]
+    }
+    if (!is.null(model$nobs) && length(obs_idx) != model$nobs) {
+      stop("'data' is not the data.frame which was used in 'model'.")
+    }
+    model_vars <- setdiff(fml_vars, id_var)
+  } else {
+    # Extract model_frame (if possible) to check if 'data' is the same
+    # data which was used in 'model'. This check is only meaningful if the
+    # model_frame can actually be extracted using model.frame().
+    raw_mf <- tryCatch(model.frame(model), error = function(error) NULL)
+    if (is.data.frame(raw_mf) && ncol(raw_mf) > 0L) {
+      model_frame <- data.table::as.data.table(raw_mf)
+      if (!data.table::fsetequal(
+        stats::na.omit(model_frame),
+        stats::na.omit(data[, names(model_frame), with = FALSE])
+      )) {
+        stop("'data' is not the data.frame which was used in 'model'.")
+      }
+    } else {
+      model_frame <- data
+    }
+
+
+    # check if model is supported by broom::augment() ... ----
+    data_model <- tryCatch(
+      broom::augment(model, data = model_frame),
+      error = function(error) {
+        paste("Models of class'", class(model), "'are not (yet) supported.")
+      }
+    )
+
+    # ... and extract the model_frame / model_dt
+    model_vars <- setdiff(
+      names(data_model),
+      c(
+        ".fitted", ".se.fit", ".resid", ".hat", ".sigma", ".cooksd", ".std.resid",
+        ".rownames", ".cluster",
+        id_var
+        # exclude id_var because it will will be added below anyway. It might be
+        # listed here, if it's used for clustering in felm() for example.
+      )
+    )
+  }
   names(model_vars) <- model_vars
 
   # fill id's ----
@@ -93,7 +141,13 @@ sdc_model <- function(data, model, id_var = getOption("sdc.id_var"), fill_id_var
       )
   }
 
-  model_dt <- stats::na.omit(data[, c(id_var, model_vars), with = FALSE])
+  model_dt <- stats::na.omit(
+    if (is.null(obs_idx)) {
+      data[, c(id_var, model_vars), with = FALSE]
+    } else {
+      data[obs_idx, c(id_var, model_vars), with = FALSE]
+    }
+  )
 
 
   # general check for number of distinct ID's ----
@@ -139,19 +193,40 @@ sdc_model <- function(data, model, id_var = getOption("sdc.id_var"), fill_id_var
 
 
   # find terms from the model
-  terms <- broom::tidy(model)[["term"]]
+  raw_terms <- broom::tidy(model)[["term"]]
+  if (is.null(raw_terms)) {
+    raw_terms <- character(0L)
+  }
+  terms <- if (inherits(model, "fixest") && length(raw_terms) > 0L) {
+    gsub("::", "", raw_terms, fixed = TRUE)
+  } else {
+    raw_terms
+  }
   terms_split <- strsplit(terms, split = ":", fixed = TRUE)
 
   # find corresponding variables to terms
-  term_vars <- lapply(terms_split, function(x) {
+  term_vars <- lapply(seq_along(terms_split), function(i) {
+    x <- terms_split[[i]]
     # unlist() drops all non-dummy variables. This is fine, because possible
     # problems would be caught during the simple distinct id checks for dummy
     # variables
-    unlist(lapply(x, function(y) {
+    matched <- unlist(lapply(x, function(y) {
       unique(
         var_levels[var_level %in% paste0(y, c("", "<zero>", "<non-zero>")), var]
       )
     }))
+    if (
+      inherits(model, "fixest") &&
+        raw_terms[[i]] != "(Intercept)" &&
+        length(matched) != length(x)
+    ) {
+      stop(
+        "Unsupported term syntax in 'fixest' model: '",
+        raw_terms[[i]],
+        "'."
+      )
+    }
+    matched
   })
 
   # drop empty items
