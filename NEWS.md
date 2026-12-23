@@ -1,3 +1,11 @@
+# sdcLog (development version)
+
+### Fixes
+
+* `sdc_model()` now supports `fixest` models (such as `fixest::feols()`) and
+  models whose `model.frame()` returns an empty list
+  (https://github.com/matthiasgomolka/sdcLog/issues/109).
+
 # 0.5.1
 
 ### Fixes
